@@ -13,6 +13,8 @@ depends:
 === END MANIFEST === */
 // clang-format on
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -467,6 +469,11 @@ class Gimbal
   float abs_angle_pit_ = 0.0f;
   float last_pit_omega_ = 0.0f;
   float last_yaw_omega_ = 0.0f;
+#if GIMBAL_YAW_OMEGA_TEST
+  // Watch 直接写入有符号目标角速度 (rad/s)，上电和测试结束时均为零。
+  volatile float yaw_test_omega_ = 0.0f;
+  LibXR::MillisecondTimestamp yaw_test_start_ = 0;
+#endif
   float reverse_flag_ = 1.0f;
   LibXR::MillisecondTimestamp patrol_start_time = 0.0f;
   float dt_ = 0.0f;
@@ -546,13 +553,47 @@ class Gimbal
     pit_output = ff_pit + fb_pit + gravity_ff_pit;
     last_pit_omega_ = target_pit_omega;
     float yaw_error = target_yaw_angle - euler_.Yaw();
-    float target_yaw_omega =
+    yaw_output = SolveYawPid(yaw_error, dt_);
+  }
+
+  float SolveYawPid(float yaw_error, float dt_)
+  {
+#if GIMBAL_YAW_OMEGA_TEST
+    // 单独测试速度环，忽略角度环和前馈。仅允许在线手动常规模式。
+    (void)yaw_error;
+    const float requested = yaw_test_omega_;
+    if (!cmd_.Online() || cmd_.GetCtrlMode() != CMD::Mode::CMD_OP_CTRL ||
+        current_mode_ != GimbalEvent::SET_MODE_COMMON || !std::isfinite(requested))
+    {
+      yaw_test_omega_ = 0.0f;
+      pid_yaw_omega_.Reset();
+      last_yaw_omega_ = 0.0f;
+      return 0.0f;
+    }
+    // 调试器断开后也能结束阶跃。仅改变有效目标才重新计时。
+    constexpr uint32_t kStepDurationMs = 2000;
+    float target_yaw_omega = std::clamp(requested, -1.0f, 1.0f);
+    const auto now = LibXR::Timebase::GetMilliseconds();
+    if (target_yaw_omega != last_yaw_omega_)
+    {
+      yaw_test_start_ = now;
+    }
+    else if (target_yaw_omega != 0.0f &&
+             (now - yaw_test_start_).ToMillisecond() >= kStepDurationMs)
+    {
+      yaw_test_omega_ = 0.0f;
+      target_yaw_omega = 0.0f;
+    }
+    const float ff_yaw = 0.0f;
+#else
+    const float target_yaw_omega =
         pid_yaw_angle_.Calculate(yaw_error, 0.0f, dt_) + target_yaw_dot_;
-    float ff_yaw = JFeedforward(target_yaw_omega, last_yaw_omega_, dt_, j_yaw_) +
-                   j_yaw_ * target_yaw_ddot_;
-    float fb_yaw = pid_yaw_omega_.Calculate(target_yaw_omega, gyro_data_.z(), dt_);
-    yaw_output = ff_yaw + fb_yaw + motor_yaw_feedback_.omega * this->yaw_k_;
+    const float ff_yaw = JFeedforward(target_yaw_omega, last_yaw_omega_, dt_, j_yaw_) +
+                         j_yaw_ * target_yaw_ddot_ + motor_yaw_feedback_.omega * yaw_k_;
+#endif
+    const float fb_yaw = pid_yaw_omega_.Calculate(target_yaw_omega, gyro_data_.z(), dt_);
     last_yaw_omega_ = target_yaw_omega;
+    return ff_yaw + fb_yaw;
   }
 
   /**
@@ -592,6 +633,10 @@ class Gimbal
     {
       return;
     };
+#if GIMBAL_YAW_OMEGA_TEST
+    // 切换模式时丢弃旧指令，避免重新使能后继续转动。
+    yaw_test_omega_ = 0.0f;
+#endif
     // SET_MODE_COMMON 与 SET_MODE_LOW_SENSITIVITY 之间切换时保持目标与 PID 状态
     if ((current_mode_ == GimbalEvent::SET_MODE_COMMON &&
          gimbal_event == GimbalEvent::SET_MODE_LOW_SENSITIVITY) ||

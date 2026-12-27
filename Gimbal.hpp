@@ -382,8 +382,8 @@ class Gimbal
     Solve(out_pit, out_yaw, target_pit_cmd_, target_yaw_cmd_, dt_);
     auto yaw_motor_cmd =
         Motor::MotorCmd({.mode = Motor::ControlMode::MODE_TORQUE, .torque = out_yaw});
-    auto pit_motor_cmd =
-        Motor::MotorCmd({.mode = Motor::ControlMode::MODE_TORQUE, .torque = out_pit});
+    auto pit_motor_cmd = Motor::MotorCmd(
+        {.mode = Motor::ControlMode::MODE_TORQUE, .torque = out_pit * reverse_flag_});
 
     if (current_mode_ == GimbalEvent::SET_MODE_RELAX)
     {

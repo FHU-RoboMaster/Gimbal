@@ -19,12 +19,14 @@ depends:
 #include <cstring>
 
 #include "CMD.hpp"
+#include "GimbalMbc.hpp"
 #include "Motor.hpp"
 #include "Referee.hpp"
 #include "cycle_value.hpp"
 #include "event.hpp"
 #include "libxr_def.hpp"
 #include "libxr_time.hpp"
+#include "logger.hpp"
 #include "pid.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"
@@ -109,6 +111,7 @@ class Gimbal
     ///< Name of the subscribed gimbal angular velocity Topic
     const char* gimbal_cmd_topic_name;  ///< 订阅的云台控制命令 Topic 名称
     ///< Name of the subscribed gimbal command Topic
+    GimbalMbc::Param mbc{};  ///< 分轴启用模型控制，未配置的轴沿用串级 PID
   };
 
   /**
@@ -171,12 +174,14 @@ class Gimbal
                                .thread_priority = LibXR::Thread::Priority::MEDIUM,
                                .euler_topic_name = "ahrs_euler",
                                .gyro_topic_name = "bmi088_gyro",
-                               .gimbal_cmd_topic_name = "gimbal_cmd"})
+                               .gimbal_cmd_topic_name = "gimbal_cmd",
+                               .mbc = {}})
       : cmd_(cmd),
         pid_yaw_angle_(param.pid_yaw_angle),
         pid_yaw_omega_(param.pid_yaw_omega),
         pid_pit_angle_(param.pid_pit_angle),
         pid_pit_omega_(param.pid_pit_omega),
+        mbc_(ConfigureMbc(param.mbc)),
         motor_yaw_(&motor_yaw),
         motor_pit_(&motor_pit),
         pit_max_angle_(param.pit_max_angle),
@@ -383,13 +388,15 @@ class Gimbal
   }
 
   /**
-   * @brief 限制 pitch 目标并计算两轴输出；RELAX 模式下电机 Relax，其他模式按电机状态使能、清错或以力矩模式下发。
-   *        Clamp the pitch target and compute both axis outputs; in RELAX mode the motors
-   *        are relaxed, otherwise they are enabled, cleared of errors or sent torque
-   *        commands depending on their state.
+   * @brief 限制 pitch 目标并计算两轴输出；RELAX 模式下电机
+   * Relax，其他模式按电机状态使能、清错或以力矩模式下发。 Clamp the pitch target and
+   * compute both axis outputs; in RELAX mode the motors are relaxed, otherwise they are
+   * enabled, cleared of errors or sent torque commands depending on their state.
    */
   void Control()
   {
+    const auto& mbc = mbc_.GetParam();
+    const bool use_mbc = mbc.enable_pit || mbc.enable_yaw;
     this->torque_ = -this->pit_lc_ * sinf(euler_.Pitch() + this->pit_theta_);
     float out_pit = 0.0f;
     float out_yaw = 0.0f;
@@ -397,17 +404,17 @@ class Gimbal
     PitchLimit(target_pit_cmd_, euler_.Pitch(), motor_pit_feedback_.abs_angle,
                pit_max_angle_, pit_min_angle_, reverse_flag_);
     Solve(out_pit, out_yaw, target_pit_cmd_, target_yaw_cmd_, dt_);
-    auto yaw_motor_cmd =
-        Motor::MotorCmd({.mode = Motor::ControlMode::MODE_TORQUE, .torque = out_yaw});
-    auto pit_motor_cmd = Motor::MotorCmd(
-        {.mode = Motor::ControlMode::MODE_TORQUE, .torque = out_pit * reverse_flag_});
-
     if (current_mode_ == GimbalEvent::SET_MODE_RELAX)
     {
       motor_yaw_->Relax();
       motor_pit_->Relax();
+      mbc_ready_ = false;
       return;
     }
+    auto yaw_motor_cmd =
+        Motor::MotorCmd({.mode = Motor::ControlMode::MODE_TORQUE, .torque = out_yaw});
+    auto pit_motor_cmd = Motor::MotorCmd(
+        {.mode = Motor::ControlMode::MODE_TORQUE, .torque = out_pit * reverse_flag_});
 
     auto motor_control =
         [&](Motor* motor, const Motor::Feedback& fb, const Motor::MotorCmd& cmd)
@@ -428,6 +435,18 @@ class Gimbal
 
     motor_control(motor_pit_, motor_pit_feedback_, pit_motor_cmd);
     motor_control(motor_yaw_, motor_yaw_feedback_, yaw_motor_cmd);
+    if (use_mbc)
+    {
+      // 回填最终选择的控制请求，保持欧拉角正方向。使能和清错拍没有力矩输出。
+      if (motor_pit_feedback_.state == 1 && motor_yaw_feedback_.state == 1)
+      {
+        mbc_.Applied(out_pit, out_yaw);
+      }
+      else
+      {
+        mbc_ready_ = false;
+      }
+    }
   }
 
   /**
@@ -446,7 +465,9 @@ class Gimbal
   LibXR::PID<float> pid_yaw_omega_;
   LibXR::PID<float> pid_pit_angle_;
   LibXR::PID<float> pid_pit_omega_;
+  GimbalMbc mbc_;
   uint64_t period_us_ = 0;
+  bool mbc_ready_ = false;
   uint64_t euler_timestamp_us_ = 0;
   Motor* motor_yaw_;
   Motor* motor_pit_;
@@ -504,9 +525,26 @@ class Gimbal
   Referee* referee_;
   LibXR::Thread thread_;
 
+  static GimbalMbc::Param ConfigureMbc(GimbalMbc::Param p)
+  {
+#if GIMBAL_YAW_OMEGA_TEST
+    if (p.enable_yaw)
+    {
+      XR_LOG_WARN("Gimbal: Yaw speed test overrides Yaw MBC");
+      p.enable_yaw = false;
+    }
+#endif
+    if ((p.enable_pit || p.enable_yaw) && !GimbalMbc::Valid(p))
+    {
+      XR_LOG_ERROR("Gimbal: invalid MBC parameters, using PID");
+      p.enable_pit = p.enable_yaw = false;
+    }
+    return p;
+  }
+
   /**
-   * @brief 把 pitch 电机角度上下限换算为欧拉角范围，并限制 pitch 目标；上下限均为 0 时不限位。
-   *        Convert the pitch motor angle limits to an Euler angle range and clamp the
+   * @brief 把 pitch 电机角度上下限换算为欧拉角范围，并限制 pitch 目标；上下限均为 0
+   * 时不限位。 Convert the pitch motor angle limits to an Euler angle range and clamp the
    *        pitch target; limiting is disabled when both limits are 0.
    *
    * @param target_pit 目标 pitch 角度 (rad)，被限幅后写回。
@@ -563,17 +601,42 @@ class Gimbal
   void Solve(float& pit_output, float& yaw_output, float target_pit_angle,
              const LibXR::CycleValue<float>& target_yaw_angle, float dt_)
   {
-    float pit_error = target_pit_angle - euler_.Pitch();
-    float target_pit_omega =
-        pid_pit_angle_.Calculate(pit_error, 0.0f, dt_) + target_pit_dot_;
-    float ff_pit = JFeedforward(target_pit_omega, last_pit_omega_, dt_, j_pit_) +
-                   j_pit_ * target_pit_ddot_;
-    float gravity_ff_pit = -this->pit_lc_ * sinf(euler_.Pitch() + this->pit_theta_);
-    float fb_pit = pid_pit_omega_.Calculate(target_pit_omega, gyro_data_.y(), dt_);
-    pit_output = ff_pit + fb_pit + gravity_ff_pit;
-    last_pit_omega_ = target_pit_omega;
-    float yaw_error = target_yaw_angle - euler_.Yaw();
-    yaw_output = SolveYawPid(yaw_error, dt_);
+    const auto& mbc = mbc_.GetParam();
+    const float pit_error = target_pit_angle - euler_.Pitch();
+    const float yaw_error = target_yaw_angle - euler_.Yaw();  // CycleValue 最短角差
+    if (!mbc.enable_pit)
+    {
+      const float target_pit_omega =
+          pid_pit_angle_.Calculate(pit_error, 0.0f, dt_) + target_pit_dot_;
+      const float ff_pit = JFeedforward(target_pit_omega, last_pit_omega_, dt_, j_pit_) +
+                           j_pit_ * target_pit_ddot_;
+      const float fb_pit =
+          pid_pit_omega_.Calculate(target_pit_omega, gyro_data_.y(), dt_);
+      pit_output = ff_pit + fb_pit + torque_;
+      last_pit_omega_ = target_pit_omega;
+    }
+    if (!mbc.enable_yaw)
+    {
+      yaw_output = SolveYawPid(yaw_error, dt_);
+    }
+    if (!mbc.enable_pit && !mbc.enable_yaw)
+    {
+      return;
+    }
+
+    if (!mbc_ready_)
+    {
+      mbc_.Reset(euler_.Pitch(), gyro_data_.y(), gyro_data_.z());
+      mbc_ready_ = true;
+    }
+    const GimbalMbc::Reference ref{.pit_dot = target_pit_dot_,
+                                   .pit_ddot = target_pit_ddot_,
+                                   .yaw_dot = target_yaw_dot_,
+                                   .yaw_ddot = target_yaw_ddot_};
+    // Step 仅更新启用的轴，保留另一轴的 PID 输出。重力只补偿一次。
+    mbc_.Step(dt_, pit_error, yaw_error, euler_.Pitch(), gyro_data_.y(), gyro_data_.z(),
+              reverse_flag_ * abs_angle_pit_, motor_yaw_feedback_.omega, ref, torque_,
+              pit_output, yaw_output);
   }
 
   float SolveYawPid(float yaw_error, float dt_)
@@ -618,7 +681,8 @@ class Gimbal
 
   /**
    * @brief 计算转动惯量前馈 J * (target_omega - last_omega) / dt。
-   *        Compute the moment-of-inertia feedforward J * (target_omega - last_omega) / dt.
+   *        Compute the moment-of-inertia feedforward J * (target_omega - last_omega) /
+   * dt.
    *
    * @param target_omega 目标角速度 (rad/s)。
    *                     Target angular velocity (rad/s).
@@ -666,6 +730,7 @@ class Gimbal
       current_mode_ = gimbal_event;
       return;
     }
+    mbc_ready_ = false;
     current_mode_ = gimbal_event;
 
     switch (gimbal_event)

@@ -19,6 +19,7 @@ depends:
 #include <cstring>
 
 #include "CMD.hpp"
+#include "GimbalGuard.hpp"
 #include "GimbalMbc.hpp"
 #include "Motor.hpp"
 #include "Referee.hpp"
@@ -293,7 +294,6 @@ class Gimbal
       }
 
       gimbal->Update();
-      gimbal->ParseCMD();
       gimbal->Control();
       LibXR::Thread::SleepUntil(last_wakeup, 1);
     }
@@ -306,8 +306,10 @@ class Gimbal
    */
   void Update()
   {
-    motor_yaw_->Update();
-    motor_pit_->Update();
+    const auto yaw_status = motor_yaw_->Update();
+    const auto pit_status = motor_pit_->Update();
+    motor_feedback_ok_ =
+        yaw_status == LibXR::ErrorCode::OK && pit_status == LibXR::ErrorCode::OK;
     motor_yaw_feedback_ = motor_yaw_->GetFeedback();
     motor_pit_feedback_ = motor_pit_->GetFeedback();
 
@@ -397,6 +399,13 @@ class Gimbal
   {
     const auto& mbc = mbc_.GetParam();
     const bool use_mbc = mbc.enable_pit || mbc.enable_yaw;
+    if (!FeedbackReady())
+    {
+      StopControl();
+      return;
+    }
+
+    ParseCMD();
     this->torque_ = -this->pit_lc_ * sinf(euler_.Pitch() + this->pit_theta_);
     float out_pit = 0.0f;
     float out_yaw = 0.0f;
@@ -404,11 +413,11 @@ class Gimbal
     PitchLimit(target_pit_cmd_, euler_.Pitch(), motor_pit_feedback_.abs_angle,
                pit_max_angle_, pit_min_angle_, reverse_flag_);
     Solve(out_pit, out_yaw, target_pit_cmd_, target_yaw_cmd_, dt_);
-    if (current_mode_ == GimbalEvent::SET_MODE_RELAX)
+    // 计算期间也可能收到遥控失联事件，下发前再次检查模式。
+    if (current_mode_ == GimbalEvent::SET_MODE_RELAX ||
+        !feedback_guard_.CheckOutput(out_pit, out_yaw))
     {
-      motor_yaw_->Relax();
-      motor_pit_->Relax();
-      mbc_ready_ = false;
+      StopControl();
       return;
     }
     auto yaw_motor_cmd =
@@ -466,8 +475,10 @@ class Gimbal
   LibXR::PID<float> pid_pit_angle_;
   LibXR::PID<float> pid_pit_omega_;
   GimbalMbc mbc_;
+  GimbalGuard feedback_guard_;
   uint64_t period_us_ = 0;
   bool mbc_ready_ = false;
+  bool motor_feedback_ok_ = false;
   uint64_t euler_timestamp_us_ = 0;
   Motor* motor_yaw_;
   Motor* motor_pit_;
@@ -540,6 +551,38 @@ class Gimbal
       p.enable_pit = p.enable_yaw = false;
     }
     return p;
+  }
+
+  bool FeedbackReady()
+  {
+    const auto age_us = [&](uint64_t stamp) -> uint64_t
+    {
+      if (stamp == 0) return UINT64_MAX;
+      return (last_online_time_ - LibXR::MicrosecondTimestamp(stamp)).ToMicrosecond();
+    };
+    const bool valid = motor_feedback_ok_ && std::isfinite(euler_.Pitch()) &&
+                       std::isfinite(euler_.Yaw()) && std::isfinite(gyro_data_.y()) &&
+                       std::isfinite(abs_angle_pit_);
+    return feedback_guard_.Allow(current_mode_ != GimbalEvent::SET_MODE_RELAX,
+                                 age_us(gyro_timestamp_us_), age_us(euler_timestamp_us_),
+                                 period_us_, valid, gyro_data_.z(),
+                                 motor_yaw_feedback_.omega);
+  }
+
+  void StopControl()
+  {
+    motor_yaw_->Relax();
+    motor_pit_->Relax();
+    mbc_ready_ = false;
+#if GIMBAL_YAW_OMEGA_TEST
+    yaw_test_omega_ = 0.0f;
+#endif
+    pid_pit_angle_.Reset();
+    pid_pit_omega_.Reset();
+    pid_yaw_angle_.Reset();
+    pid_yaw_omega_.Reset();
+    last_pit_omega_ = 0.0f;
+    last_yaw_omega_ = 0.0f;
   }
 
   /**
@@ -674,7 +717,8 @@ class Gimbal
     const float ff_yaw = JFeedforward(target_yaw_omega, last_yaw_omega_, dt_, j_yaw_) +
                          j_yaw_ * target_yaw_ddot_ + motor_yaw_feedback_.omega * yaw_k_;
 #endif
-    const float fb_yaw = pid_yaw_omega_.Calculate(target_yaw_omega, gyro_data_.z(), dt_);
+    const float fb_yaw = CalculateYawRate(pid_yaw_omega_, target_yaw_omega,
+                                          last_yaw_omega_, gyro_data_.z(), dt_);
     last_yaw_omega_ = target_yaw_omega;
     return ff_yaw + fb_yaw;
   }

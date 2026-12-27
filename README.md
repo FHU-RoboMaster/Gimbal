@@ -4,7 +4,9 @@
 
 ## 1. 模块作用 / Purpose
 
-构造时，Gimbal 创建线程 `GimbalThread`（栈深 `param.task_stack_depth`，优先级 `param.thread_priority`）。线程订阅云台命令、姿态欧拉角和角速度三个 Topic，每轮依次刷新电机反馈、解析命令、计算并下发输出，然后休眠 2 ms。
+构造时，Gimbal 创建线程 `GimbalThread`（栈深 `param.task_stack_depth`，优先级 `param.thread_priority`）。线程订阅云台命令、姿态欧拉角和角速度三个 Topic，按 1 ms 周期刷新电机反馈、解析命令、计算并下发输出。PID 使用实测的 `dt_`（秒）。
+
+每次收到新角速度样本，`gyro_timestamp_us_` 保存该样本的源时间戳，`gyro_interval_us_` 保存相邻两次已接收样本的间隔（微秒，首帧为 0），`gyro_update_count_` 加一。无新样本时继续使用上次反馈，计数和时间戳保持不变。
 
 控制以 IMU 欧拉角为角度反馈、IMU 角速度为角速度反馈，两轴各有一组角度环与角速度环。pitch 输出由转动惯量前馈（`j_pit`）、角速度环和重力补偿 `-pit_lc · sin(pitch + pit_theta)` 组成；yaw 输出由转动惯量前馈（`j_yaw`）、角速度环和阻尼项 `yaw_k · yaw 电机角速度` 组成。两轴输出均以力矩模式下发给电机。
 
@@ -12,7 +14,7 @@
 
 pitch 的机械限位由 `pit_max_angle` 与 `pit_min_angle` 给出，二者是 pitch 电机 `abs_angle` 的上下限，均为 0 时不限位。Gimbal 把限位换算为欧拉角范围并限制 pitch 目标，`reverse_flag` 给出电机角与欧拉角的方向关系。
 
-Upon construction, Gimbal creates the thread `GimbalThread` (stack depth `param.task_stack_depth`, priority `param.thread_priority`). The thread subscribes to the gimbal command, attitude Euler angle and angular velocity Topics. Each iteration refreshes the motor feedback, parses the command, computes and sends the outputs, and then sleeps for 2 ms.
+Upon construction, Gimbal creates the thread `GimbalThread` (stack depth `param.task_stack_depth`, priority `param.thread_priority`). The thread subscribes to the gimbal command, attitude Euler angle and angular velocity Topics. It targets a 1 ms period and uses measured `dt_` in seconds. Only new gyro samples update the source timestamp `gyro_timestamp_us_`, sample interval `gyro_interval_us_` (zero for the first sample) and count `gyro_update_count_`.
 
 The control uses the IMU Euler angles as angle feedback and the IMU angular velocity as angular-velocity feedback, with one angle loop and one angular-velocity loop per axis. The pitch output consists of the moment-of-inertia feedforward (`j_pit`), the angular-velocity loop and the gravity compensation `-pit_lc · sin(pitch + pit_theta)`. The yaw output consists of the moment-of-inertia feedforward (`j_yaw`), the angular-velocity loop and the damping term `yaw_k · yaw motor angular velocity`. Both outputs are sent to the motors in torque mode.
 

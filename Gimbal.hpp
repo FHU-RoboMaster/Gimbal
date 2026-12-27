@@ -198,7 +198,8 @@ class Gimbal
   {
     UNUSED(referee_);
 
-    thread_.Create(this, ThreadFunc, "GimbalThread", param.task_stack_depth, param.thread_priority);
+    thread_.Create(this, ThreadFunc, "GimbalThread", param.task_stack_depth,
+                   param.thread_priority);
     auto lost_ctrl_callback = LibXR::Callback<uint32_t>::Create(
         [](bool in_isr, Gimbal* gimbal, uint32_t event_id)
         {
@@ -236,16 +237,17 @@ class Gimbal
   };
 
   /**
-   * @brief 控制线程函数：订阅命令、姿态与角速度，每 2 ms 执行一轮 Update、ParseCMD 与 Control。
-   *        Control thread function: subscribes to the command, attitude and angular
-   *        velocity Topics and runs Update, ParseCMD and Control every 2 ms.
+   * @brief 控制线程函数：订阅命令、姿态与角速度，每 1 ms 执行一轮 Update、ParseCMD 与
+   * Control。 Control thread function: subscribes to the command, attitude and angular
+   *        velocity Topics and runs Update, ParseCMD and Control every 1 ms.
    *
    * @param gimbal Gimbal 实例指针。
    *               Pointer to the Gimbal instance.
    */
   static void ThreadFunc(Gimbal* gimbal)
   {
-    LibXR::Topic::ASyncSubscriber<CMD::GimbalCMD> cmd_suber(gimbal->gimbal_cmd_topic_name_);
+    LibXR::Topic::ASyncSubscriber<CMD::GimbalCMD> cmd_suber(
+        gimbal->gimbal_cmd_topic_name_);
     LibXR::Topic::ASyncSubscriber<LibXR::EulerAngle<float>> euler_suber(
         gimbal->euler_topic_name_);
     LibXR::Topic::ASyncSubscriber<Eigen::Matrix<float, 3, 1>> gyro_suber(
@@ -255,6 +257,7 @@ class Gimbal
     gyro_suber.StartWaiting();
 
     gimbal->last_online_time_ = LibXR::Timebase::GetMicroseconds();
+    auto last_wakeup = LibXR::Timebase::GetMilliseconds();
 
     while (true)
     {
@@ -265,19 +268,29 @@ class Gimbal
       }
       if (euler_suber.Available())
       {
+        gimbal->euler_timestamp_us_ = euler_suber.GetTimestamp();
         gimbal->euler_ = euler_suber.GetData();
         euler_suber.StartWaiting();
       }
       if (gyro_suber.Available())
       {
+        // Use the timestamp paired with this sample, not the control thread wakeup.
+        const auto stamp = gyro_suber.GetTimestamp();
         gimbal->gyro_data_ = gyro_suber.GetData();
+        if (gimbal->gyro_update_count_ != 0)
+        {
+          const LibXR::MicrosecondTimestamp previous(gimbal->gyro_timestamp_us_);
+          gimbal->gyro_interval_us_ = (stamp - previous).ToMicrosecond();
+        }
+        gimbal->gyro_timestamp_us_ = stamp;
+        ++gimbal->gyro_update_count_;
         gyro_suber.StartWaiting();
       }
 
       gimbal->Update();
       gimbal->ParseCMD();
       gimbal->Control();
-      LibXR::Thread::Sleep(2);
+      LibXR::Thread::SleepUntil(last_wakeup, 1);
     }
   };
 
@@ -294,7 +307,9 @@ class Gimbal
     motor_pit_feedback_ = motor_pit_->GetFeedback();
 
     auto now = LibXR::Timebase::GetMicroseconds();
-    this->dt_ = (now - this->last_online_time_).ToSecondf();
+    const auto period = now - last_online_time_;
+    period_us_ = period.ToMicrosecond();
+    dt_ = period.ToSecondf();
     this->last_online_time_ = now;
 
     abs_angle_pit_ = motor_pit_feedback_.abs_angle - pit_zero_;
@@ -431,6 +446,8 @@ class Gimbal
   LibXR::PID<float> pid_yaw_omega_;
   LibXR::PID<float> pid_pit_angle_;
   LibXR::PID<float> pid_pit_omega_;
+  uint64_t period_us_ = 0;
+  uint64_t euler_timestamp_us_ = 0;
   Motor* motor_yaw_;
   Motor* motor_pit_;
   float torque_;
@@ -439,7 +456,10 @@ class Gimbal
   Motor::Feedback motor_pit_feedback_;
 
   CMD::GimbalCMD cmd_data_;
-  Eigen::Matrix<float, 3, 1> gyro_data_;
+  Eigen::Matrix<float, 3, 1> gyro_data_ = Eigen::Matrix<float, 3, 1>::Zero();
+  uint64_t gyro_timestamp_us_ = 0;
+  volatile uint64_t gyro_interval_us_ = 0;
+  uint32_t gyro_update_count_ = 0;
   LibXR::EulerAngle<float> euler_;
 
   LibXR::Event gimbal_event_;

@@ -138,13 +138,13 @@ The subscribed Topic names match the names used by the publishing instances: `gi
 
 ## 5. 配置示例 / Configuration Example
 
-`xrobot instance add QDU-Robomaster/Gimbal` 写入的实例，依赖填写为其他模块实例的 id，参数取自 bsp-dev-c 的 `User/RobotConfig/omni_infantry_3.yaml`：
+`xrobot instance add FHU-RoboMaster/Gimbal` 写入的实例，依赖填写为其他模块实例的 id，参数取自 bsp-dev-c 的 `User/RobotConfig/omni_infantry_3.yaml`：
 
-An instance written by `xrobot instance add QDU-Robomaster/Gimbal`, with the dependencies set to the ids of other Module instances and the parameters taken from `User/RobotConfig/omni_infantry_3.yaml` of bsp-dev-c:
+An instance written by `xrobot instance add FHU-RoboMaster/Gimbal`, with the dependencies set to the ids of other Module instances and the parameters taken from `User/RobotConfig/omni_infantry_3.yaml` of bsp-dev-c:
 
 ```yaml
 modules:
-  - module: QDU-Robomaster/Gimbal
+  - module: FHU-RoboMaster/Gimbal
     id: gimbal
     args:
       - cmd: cmd
@@ -203,16 +203,16 @@ modules:
           gimbal_cmd_topic_name: "gimbal_cmd"
 ```
 
-`cmd` 取自 `QDU-Robomaster/CMD` 实例，`motor_pit` 与 `motor_yaw` 取自实现 `Motor` 接口的电机实例（该配置中分别为 `QDU-Robomaster/RMMotor` 与 `QDU-Robomaster/DMMotor` 实例），它们须在本实例之前列出。`referee` 填 `nullptr`，或填 `QDU-Robomaster/Referee` 实例；指针依赖写成 `'&id'`。
+`cmd` 取自 `QDU-Robomaster/CMD` 实例，`motor_pit` 与 `motor_yaw` 取自实现 `Motor` 接口的电机实例（该配置中分别为 `FHU-RoboMaster/RMMotor` 与 `QDU-Robomaster/DMMotor` 实例），它们须在本实例之前列出。`referee` 填 `nullptr`，或填 `QDU-Robomaster/Referee` 实例；指针依赖写成 `'&id'`。
 
-`cmd` is taken from a `QDU-Robomaster/CMD` instance, and `motor_pit` and `motor_yaw` from motor instances implementing the `Motor` interface (a `QDU-Robomaster/RMMotor` and a `QDU-Robomaster/DMMotor` instance in that configuration); they are listed before this instance. `referee` is `nullptr` or a `QDU-Robomaster/Referee` instance; pointer dependencies are written as `'&id'`.
+`cmd` is taken from a `QDU-Robomaster/CMD` instance, and `motor_pit` and `motor_yaw` from motor instances implementing the `Motor` interface (a `FHU-RoboMaster/RMMotor` and a `QDU-Robomaster/DMMotor` instance in that configuration); they are listed before this instance. `referee` is `nullptr` or a `QDU-Robomaster/Referee` instance; pointer dependencies are written as `'&id'`.
 
 ## 6. 依赖与硬件 / Dependencies and Hardware
 
 依赖：
 
 - `QDU-Robomaster/CMD`：云台命令、控制模式与 CMD 事件。
-- `QDU-Robomaster/Motor`：pitch 与 yaw 电机的接口。
+- `FHU-RoboMaster/Motor`：pitch 与 yaw 电机的接口。
 - `QDU-Robomaster/Referee`：`referee` 参数的类型。
 - LibXR。
 
@@ -221,7 +221,7 @@ modules:
 Dependencies:
 
 - `QDU-Robomaster/CMD`: gimbal command, control mode and CMD events.
-- `QDU-Robomaster/Motor`: interface of the pitch and yaw motors.
+- `FHU-RoboMaster/Motor`: interface of the pitch and yaw motors.
 - `QDU-Robomaster/Referee`: type of the `referee` parameter.
 - LibXR.
 

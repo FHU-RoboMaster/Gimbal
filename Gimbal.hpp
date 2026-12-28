@@ -6,7 +6,7 @@ module_description: 云台控制模块：pitch / yaw 两轴的角度环与角速
 depends:
 - id: QDU-Robomaster/CMD
   ref: same-or-dev
-- id: QDU-Robomaster/Motor
+- id: FHU-RoboMaster/Motor
   ref: same-or-dev
 - id: QDU-Robomaster/Referee
   ref: same-or-dev

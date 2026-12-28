@@ -24,6 +24,16 @@ The pitch mechanical limit is given by `pit_max_angle` and `pit_min_angle`, the 
 
 ## 2. 模式与目标解析 / Modes and Target Resolution
 
+上电首次就绪前，云台保持放松，缺少 IMU 数据不会锁存超时。若已经选择控制模式，首次收到新鲜、有效的角速度和欧拉角后，控制器以实测姿态初始化目标。等待时切回放松或遥控失联会取消使能请求。
+
+可在调试器中查看 `feedback_guard_.imu_state_` 和 `feedback_guard_.fault_`。首次等待为 `WAITING`，数据有效为 `READY`，就绪后数据超时或无效为 `UNAVAILABLE`。运行中任一 IMU 数据超过 50 ms 未更新会锁存 `IMU_TIMEOUT`。数据恢复不会解除故障，需先进入 `SET_MODE_RELAX` 再重新选择控制模式。
+
+At startup the motors remain relaxed until both IMU inputs are fresh and finite.
+An early control request starts from the measured attitude when feedback is ready.
+Relaxing the gimbal or losing the remote cancels the request. Once ready, a gyro or
+Euler timeout over 50 ms during control latches a fault. Return to `SET_MODE_RELAX`
+before re-enabling control, even if the IMU is already reporting again.
+
 `GetEvent()` 返回的 `LibXR::Event` 注册了全局枚举 `GimbalEvent` 的四个值：`SET_MODE_RELAX`、`SET_MODE_COMMON`、`SET_MODE_AUTOPATROL`、`SET_MODE_LOW_SENSITIVITY`。激活对应的事件 ID 即切换模式，通常由 `EventBinder` 把遥控器事件绑定到这些 ID。CMD 的 `CMD_EVENT_START_CTRL` 与 `CMD_EVENT_LOST_CTRL` 都切换到 `SET_MODE_RELAX`。
 
 - `SET_MODE_RELAX`：失能电机，目标清零，PID 复位；运行期间两轴电机 `Relax()`。

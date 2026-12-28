@@ -399,12 +399,22 @@ class Gimbal
   {
     const auto& mbc = mbc_.GetParam();
     const bool use_mbc = mbc.enable_pit || mbc.enable_yaw;
+    const bool waiting = feedback_guard_.GetImuState() == GimbalGuard::ImuState::WAITING;
     if (!FeedbackReady())
     {
       StopControl();
       return;
     }
 
+    // 上电期间收到的使能请求以首次有效姿态为起点。
+    // A mode selected before the first IMU sample must start at the live attitude.
+    if (waiting)
+    {
+      target_pit_cmd_ = euler_.Pitch();
+      target_yaw_cmd_ = euler_.Yaw();
+      if (current_mode_ == GimbalEvent::SET_MODE_AUTOPATROL)
+        patrol_start_time = LibXR::Timebase::GetMilliseconds();
+    }
     ParseCMD();
     this->torque_ = -this->pit_lc_ * sinf(euler_.Pitch() + this->pit_theta_);
     float out_pit = 0.0f;
@@ -560,13 +570,13 @@ class Gimbal
       if (stamp == 0) return UINT64_MAX;
       return (last_online_time_ - LibXR::MicrosecondTimestamp(stamp)).ToMicrosecond();
     };
-    const bool valid = motor_feedback_ok_ && std::isfinite(euler_.Pitch()) &&
-                       std::isfinite(euler_.Yaw()) && std::isfinite(gyro_data_.y()) &&
-                       std::isfinite(abs_angle_pit_);
+    const bool imu_finite = std::isfinite(euler_.Pitch()) && std::isfinite(euler_.Yaw()) &&
+                            std::isfinite(gyro_data_.y());
+    const bool valid = motor_feedback_ok_ && std::isfinite(abs_angle_pit_);
     return feedback_guard_.Allow(current_mode_ != GimbalEvent::SET_MODE_RELAX,
                                  age_us(gyro_timestamp_us_), age_us(euler_timestamp_us_),
                                  period_us_, valid, gyro_data_.z(),
-                                 motor_yaw_feedback_.omega);
+                                 motor_yaw_feedback_.omega, imu_finite);
   }
 
   void StopControl()

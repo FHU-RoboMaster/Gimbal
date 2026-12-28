@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "GimbalKinematics.hpp"
+
 /**
  * @brief 云台模型补偿控制器：刚体模型补偿、状态反馈与扩张状态观测器（ESO）。
  *        Model-based gimbal controller: rigid-body model compensation, state feedback
@@ -120,9 +122,12 @@ class GimbalMbc
     float eso_yaw;
   };
 
-  /// ESO 带宽上限 (rad/s)：dt 取到 MAX_DT 时 wo * dt 仍不超过 3
-  /// Upper bound of the ESO bandwidth (rad/s): wo * dt stays within 3 at dt = MAX_DT
-  static constexpr float MAX_WO = 300.0f;
+  /// 显式欧拉稳定裕量，严格要求 wo * MAX_DT < 1.2。
+  /// Strict Euler bound. Compute the cutoff once to avoid rounding 120 * 0.01f down.
+  static constexpr float MAX_DT = 0.01f;
+  static constexpr double MAX_ESO_WO_DT = 1.2;
+  static constexpr float MAX_WO = static_cast<float>(MAX_ESO_WO_DT / MAX_DT);
+  static constexpr float MAX_ESO_DISTURBANCE_RATIO = 2.0f;
 
   /**
    * @brief 参数能否使用：惯量在整个 pitch 范围为正，增益、限幅与平滑尺度在有效范围内。
@@ -136,7 +141,7 @@ class GimbalMbc
         [&](float kp, float kd, float wo, float wmax, float b, float tc, float limit)
     {
       return finite(kp) && kp >= 0.0f && finite(kd) && kd > 0.0f && wo >= 0.0f &&
-             wo <= MAX_WO && finite(wmax) && wmax > 0.0f && finite(b) && b >= 0.0f &&
+             wo < MAX_WO && finite(wmax) && wmax > 0.0f && finite(b) && b >= 0.0f &&
              finite(tc) && tc >= 0.0f && finite(limit) && limit > 0.0f;
     };
     // Pitch 单轴且未启用交叉补偿时，不要求先辨识 Yaw 惯量。
@@ -166,7 +171,27 @@ class GimbalMbc
    * @brief 更换参数；观测器状态保留。
    *        Replace the parameters; the observer state is kept.
    */
-  void SetParam(const Param& param) { param_ = param; }
+  void SetParam(const Param& param) { ApplyParam(param, false, 0.0f, 0.0f, 0.0f); }
+
+  /**
+   * @brief 校验后更新参数，可选复位观测器。拒绝时保留所有状态。
+   *        Validate before updating parameters and optionally resetting the observers.
+   *        A rejected update preserves all state.
+   */
+  bool ApplyParam(const Param& param, bool reset_observer, float pit, float gyro_pit,
+                  float gyro_yaw)
+  {
+    if (!Valid(param))
+    {
+      return false;
+    }
+    param_ = param;
+    if (reset_observer)
+    {
+      Reset(pit, gyro_pit, gyro_yaw);
+    }
+    return true;
+  }
 
   /**
    * @brief 观测器从当前角速度重新开始，扰动估计清零。
@@ -181,7 +206,7 @@ class GimbalMbc
     terms_ = {};
     pit_z1_ = gyro_pit;
     pit_z2_ = 0.0f;
-    yaw_z1_ = YawRate(pit, gyro_yaw);
+    yaw_z1_ = GimbalKinematics::ProjectYawRate(pit, gyro_yaw);
     yaw_z2_ = 0.0f;
     pit_a_ = 0.0f;
     yaw_a_ = 0.0f;
@@ -217,7 +242,7 @@ class GimbalMbc
   {
     dt = std::clamp(dt, MIN_DT, MAX_DT);
     const float wp = gyro_pit;
-    const float wy = YawRate(pit, gyro_yaw);
+    const float wy = GimbalKinematics::ProjectYawRate(pit, gyro_yaw);
     const float s2 = sinf(2.0f * pit);
     const float c2 = cosf(2.0f * pit);
     const float jy = param_.j_yaw0 + param_.j_yaw_c2 * c2 + param_.j_yaw_s2 * s2;
@@ -227,7 +252,8 @@ class GimbalMbc
 
     if (param_.enable_yaw)
     {
-      Observe(yaw_z1_, yaw_z2_, yaw_a_, wy, param_.yaw_wo, dt);
+      Observe(yaw_z1_, yaw_z2_, yaw_a_, wy, param_.yaw_wo, dt,
+              param_.yaw_torque_max, jy);
       const float wd = std::clamp(param_.yaw_kp / param_.yaw_kd * yaw_err,
                                   -param_.yaw_wmax, param_.yaw_wmax) +
                        ref.yaw_dot;
@@ -256,7 +282,8 @@ class GimbalMbc
     {
       return;
     }
-    Observe(pit_z1_, pit_z2_, pit_a_, wp, param_.pit_wo, dt);
+    Observe(pit_z1_, pit_z2_, pit_a_, wp, param_.pit_wo, dt,
+            param_.pit_torque_max, param_.j_pit);
     // pitch：交叉项用本拍 yaw 实际施加的角加速度
     // pitch: the cross term uses the yaw acceleration applied this tick
     const float wd = std::clamp(param_.pit_kp / param_.pit_kd * pit_err, -param_.pit_wmax,
@@ -303,15 +330,7 @@ class GimbalMbc
   /// Range of dt (s): abnormal intervals beyond scheduling jitter must not make the
   /// observers diverge
   static constexpr float MIN_DT = 0.0005f;
-  static constexpr float MAX_DT = 0.01f;
-  /// yaw 角速度换算时 cos(theta) 的下限 / Lower bound of cos(theta) in the yaw rate
-  static constexpr float MIN_COS = 0.2f;
   static constexpr float TWO_PI = 6.28318530717958647692f;
-
-  static float YawRate(float pit, float gyro_yaw)
-  {
-    return gyro_yaw / std::max(cosf(pit), MIN_COS);
-  }
 
   float Friction(float w, float b, float tc) const
   {
@@ -344,11 +363,28 @@ class GimbalMbc
     yaw_base_ += k * (wy - yaw_joint_rate - yaw_base_);
   }
 
-  static void Observe(float& z1, float& z2, float a_prev, float w, float wo, float dt)
+  static void Observe(float& z1, float& z2, float a_prev, float w, float wo, float dt,
+                      float torque_max, float inertia)
   {
-    const float e = w - z1;
-    z1 += dt * (a_prev + z2 + 2.0f * wo * e);
-    z2 += dt * wo * wo * e;
+    const float limit = MAX_ESO_DISTURBANCE_RATIO * torque_max / inertia;
+    const auto advance = [&](float step_dt)
+    {
+      const float e = w - z1;
+      z1 += step_dt * (a_prev + z2 + 2.0f * wo * e);
+      z2 = std::clamp(z2 + step_dt * wo * wo * e, -limit, limit);
+    };
+
+    // z2 限幅时 z1 的欧拉极点为 1 - 2 * wo * dt，必要时分两步。
+    // When z2 clips, the z1 pole becomes 1 - 2 * wo * dt. Split only unsafe steps.
+    if (wo * dt >= 1.0f && std::abs(z2 + dt * wo * wo * (w - z1)) >= limit)
+    {
+      advance(0.5f * dt);
+      advance(0.5f * dt);
+    }
+    else
+    {
+      advance(dt);
+    }
   }
 
   Param param_;

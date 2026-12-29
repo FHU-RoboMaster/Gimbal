@@ -9,35 +9,58 @@
 #include "pid.hpp"
 
 /**
- * @brief 云台运动学与驱动限幅。 / Gimbal kinematics and driver limits.
+ * @brief 云台运动学与抗积分饱和。 / Gimbal kinematics and PID anti-windup.
  */
 class GimbalKinematics
 {
  public:
   static constexpr float MIN_COS = 0.2f;
-  static constexpr float LEGACY_GM6020_TORQUE_LIMIT = 0.741f * 3.0f;
-  static constexpr float GM6020_OVER_TEMP_C = 75.0f;
 
-  /// 将机体 z 轴角速度投影到 yaw。 / Project body z rate onto yaw.
-  static float ProjectYawRate(float pitch_rad, float gyro_z)
+  /// 速度环限幅只作用于 PID。保留本拍前馈供观测，下一拍计算前清除。
+  /// LibXR includes stored feedforward in Calculate(). Clear it before limiting
+  /// the PID term, then store and add this tick's compensation exactly once.
+  static float CalculateRate(LibXR::PID<float>& pid, float target, float feedback,
+                             float dt, float feedforward)
   {
-    return gyro_z / std::max(std::cos(pitch_rad), MIN_COS);
+    pid.SetFeedForward(0.0f);
+    const float pid_output = pid.Calculate(target, feedback, dt);
+    pid.SetFeedForward(feedforward);
+    return pid_output + pid.GetFeedForward();
   }
 
-  /**
-   * @brief 按旧版 GM6020 驱动规则计算有效请求，保留欧拉角正方向。
-   *        Apply legacy GM6020 limits in Euler coordinates, before motor reversal.
-   */
-  static float ComputeEffectiveTorque(float requested_torque, uint8_t motor_state,
-                                      float motor_temp_c)
+  /// 停车与换向清积分，保留制动反馈。 / Clear I on stops and reversals, retaining braking.
+  static float CalculateYawRate(LibXR::PID<float>& pid, float target, float previous,
+                                float feedback, float dt, float feedforward = 0.0f)
   {
-    if (motor_state != 1 || !std::isfinite(requested_torque) ||
-        !std::isfinite(motor_temp_c) || motor_temp_c > GM6020_OVER_TEMP_C)
+    constexpr float STOP_BAND = 0.01f;
+    const bool stopping = std::abs(target) <= STOP_BAND;
+    if (stopping || target * previous < 0.0f)
     {
-      return 0.0f;
+      pid.SetIntegralError(0.0f);
     }
-    return std::clamp(requested_torque, -LEGACY_GM6020_TORQUE_LIMIT,
-                      LEGACY_GM6020_TORQUE_LIMIT);
+    const float output = CalculateRate(pid, target, feedback, dt, feedforward);
+    if (stopping)
+    {
+      pid.SetIntegralError(0.0f);
+    }
+    return output;
+  }
+
+  struct EulerRates
+  {
+    float pitch;
+    float yaw;
+  };
+
+  /// 机体系角速度转 ZYX 欧拉角速度 (rad/s)，俯仰接近 ±90° 时限制偏航增益。
+  /// Convert body rates to ZYX Euler rates (rad/s), bounding yaw gain near ±90° pitch.
+  static EulerRates ComputeEulerRates(float roll_rad, float pitch_rad, float gyro_y,
+                                      float gyro_z)
+  {
+    const float sr = std::sin(roll_rad);
+    const float cr = std::cos(roll_rad);
+    const float cp = std::max(std::cos(pitch_rad), MIN_COS);
+    return {gyro_y * cr - gyro_z * sr, (gyro_y * sr + gyro_z * cr) / cp};
   }
 
   /**
@@ -60,27 +83,6 @@ class GimbalKinematics
         has_analytic_accel ? analytic_ddot : (target_omega - last_omega) / dt;
     return inertia * std::clamp(accel, -max_accel, max_accel);
   }
-
-  /**
-   * @brief 仅回滚加剧驱动饱和的积分增量，总输出包含前馈。
-   *        Undo only integral updates that deepen saturation after feedforward.
-   */
-  static float ApplyDriverAntiWindup(LibXR::PID<float>& pid, float prev_integral,
-                                     float total_output,
-                                     float driver_limit = LEGACY_GM6020_TORQUE_LIMIT)
-  {
-    if (std::abs(total_output) > driver_limit && pid.I() > 0.0f)
-    {
-      const float cur_integral = pid.GetIntegralError();
-      if ((total_output > 0.0f && cur_integral > prev_integral) ||
-          (total_output < 0.0f && cur_integral < prev_integral))
-      {
-        pid.SetIntegralError(prev_integral);
-        total_output += (prev_integral - cur_integral) * pid.I();
-      }
-    }
-    return total_output;
-  }
 };
 
 /**
@@ -88,9 +90,9 @@ class GimbalKinematics
  *        Multiple publishers, one control thread. Only the consumer clears RELAX.
  *
  * LibXR::LatestSnapshot 仅支持单生产者。将模式与待处理标志合并为一次原子发布，
- * 避免中断抢占线程时丢失放松事件。模式编号使用低 30 位。
- * LibXR::LatestSnapshot is single-producer. Publish the mode (low 30 bits) and
- * sticky flags together so an interrupt can preempt another publisher safely.
+ * 避免中断抢占线程时丢失放松事件。模式编号使用低 31 位。
+ * LibXR::LatestSnapshot is single-producer. Publish the mode (low 31 bits) and
+ * sticky RELAX bit together so an interrupt can preempt another publisher safely.
  */
 template <typename ModeEnum>
 class GimbalModeSync
@@ -103,7 +105,7 @@ class GimbalModeSync
   void RequestMode(ModeEnum mode, bool is_relax)
   {
     const uint32_t request =
-        (static_cast<uint32_t>(mode) & MODE_MASK) | PENDING | (is_relax ? RELAX : 0U);
+        (static_cast<uint32_t>(mode) & MODE_MASK) | (is_relax ? RELAX : 0U);
     uint32_t previous = state_.load(std::memory_order_relaxed);
     while (!state_.compare_exchange_weak(previous, request | (previous & RELAX),
                                          std::memory_order_release,
@@ -112,16 +114,12 @@ class GimbalModeSync
     }
   }
 
-  /**
-   * @brief 每拍返回最新模式，返回值表示是否有新请求。初始模式为零。
-   *        Always read the latest mode (initially zero). Return true on a new request.
-   */
-  bool ConsumeOnControlThread(ModeEnum& out_mode, bool& out_forced_relax)
+  /// 读取最新模式，仅清除放松标志。 / Read the latest mode and clear only RELAX.
+  void ConsumeOnControlThread(ModeEnum& out_mode, bool& out_forced_relax)
   {
     const uint32_t state = state_.fetch_and(MODE_MASK, std::memory_order_acquire);
     out_mode = static_cast<ModeEnum>(state & MODE_MASK);
     out_forced_relax = (state & RELAX) != 0U;
-    return (state & PENDING) != 0U;
   }
 
   /// 下发前检查本拍新到的放松事件。 / Check for a mid-tick RELAX before output.
@@ -132,7 +130,6 @@ class GimbalModeSync
 
  private:
   static constexpr uint32_t RELAX = 1U << 31;
-  static constexpr uint32_t PENDING = 1U << 30;
-  static constexpr uint32_t MODE_MASK = ~(RELAX | PENDING);
+  static constexpr uint32_t MODE_MASK = ~RELAX;
   std::atomic<uint32_t> state_{0};
 };

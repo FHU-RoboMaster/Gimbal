@@ -6,17 +6,25 @@
 
 构造时，Gimbal 创建线程 `GimbalThread`（栈深 `param.task_stack_depth`，优先级 `param.thread_priority`）。线程订阅云台命令、姿态欧拉角和角速度三个 Topic，按 1 ms 周期刷新电机反馈、解析命令、计算并下发输出。PID 使用实测的 `dt_`（秒）。
 
-每次收到新角速度样本，`gyro_timestamp_us_` 保存该样本的源时间戳，`gyro_interval_us_` 保存相邻两次已接收样本的间隔（微秒，首帧为 0），`gyro_update_count_` 加一。无新样本时继续使用上次反馈，计数和时间戳保持不变。
+角速度和欧拉角分别使用样本的源时间戳检查时效。无新样本时保持上一次的反馈和时间戳。
 
-控制以 IMU 欧拉角为角度反馈、IMU 角速度为角速度反馈，两轴各有一组角度环与角速度环。pitch 输出由转动惯量前馈（`j_pit`）、角速度环和重力补偿 `-pit_lc · sin(pitch + pit_theta)` 组成；yaw 输出由转动惯量前馈（`j_yaw`）、角速度环和阻尼项 `yaw_k · yaw 电机角速度` 组成。两轴输出均以力矩模式下发给电机。
+两轴角度环使用 IMU 欧拉角。每拍由 `GimbalKinematics::ComputeEulerRates()` 根据横滚角和俯仰角，将机体系 Y、Z 轴角速度转换为 ZYX 俯仰和偏航欧拉角速度（rad/s），供两个速度环使用。偏航分母 `cos(pitch)` 的下限为 0.2。
+
+pitch 输出由转动惯量前馈（`j_pit`）、角速度环和重力补偿 `-pit_lc · sin(pitch + pit_theta)` 组成。yaw 输出由转动惯量前馈（`j_yaw`）、角速度环和阻尼项 `yaw_k · yaw 电机角速度` 组成。两轴输出均以力矩模式下发给电机。
+
+各轴速度环使用 LibXR 的 `PID::Calculate()` 按各自的 `out_limit` 执行抗积分饱和和 PID 输出限幅。云台随后在速度环外叠加前馈与补偿，合成力矩由电机驱动最终限幅。
 
 每轮刷新反馈后，Gimbal 发布 yaw 与 pitch 电机相对零点的角度（见第 4 节 Topic）。
 
 pitch 的机械限位由 `pit_max_angle` 与 `pit_min_angle` 给出，二者是 pitch 电机 `abs_angle` 的上下限，均为 0 时不限位。Gimbal 把限位换算为欧拉角范围并限制 pitch 目标，`reverse_flag` 给出电机角与欧拉角的方向关系。
 
-Upon construction, Gimbal creates the thread `GimbalThread` (stack depth `param.task_stack_depth`, priority `param.thread_priority`). The thread subscribes to the gimbal command, attitude Euler angle and angular velocity Topics. It targets a 1 ms period and uses measured `dt_` in seconds. Only new gyro samples update the source timestamp `gyro_timestamp_us_`, sample interval `gyro_interval_us_` (zero for the first sample) and count `gyro_update_count_`.
+Upon construction, Gimbal creates the thread `GimbalThread` (stack depth `param.task_stack_depth`, priority `param.thread_priority`). The thread subscribes to the gimbal command, attitude Euler angle and angular velocity Topics. It targets a 1 ms period and uses measured `dt_` in seconds. Gyro and Euler freshness checks use the timestamp of the last received sample on each topic.
 
-The control uses the IMU Euler angles as angle feedback and the IMU angular velocity as angular-velocity feedback, with one angle loop and one angular-velocity loop per axis. The pitch output consists of the moment-of-inertia feedforward (`j_pit`), the angular-velocity loop and the gravity compensation `-pit_lc · sin(pitch + pit_theta)`. The yaw output consists of the moment-of-inertia feedforward (`j_yaw`), the angular-velocity loop and the damping term `yaw_k · yaw motor angular velocity`. Both outputs are sent to the motors in torque mode.
+Both angle loops use the IMU Euler angles. Once per tick, `GimbalKinematics::ComputeEulerRates()` uses roll and pitch to convert the body Y and Z rates to ZYX pitch and yaw rates (rad/s) for the rate loops. The yaw denominator `cos(pitch)` has a lower bound of 0.2.
+
+The pitch output consists of the moment-of-inertia feedforward (`j_pit`), the angular-velocity loop and the gravity compensation `-pit_lc · sin(pitch + pit_theta)`. The yaw output consists of the moment-of-inertia feedforward (`j_yaw`), the angular-velocity loop and the damping term `yaw_k · yaw motor angular velocity`. Both outputs are sent to the motors in torque mode.
+
+Each rate loop uses LibXR's `PID::Calculate()` with its own `out_limit` for anti-windup and PID output limiting. The controller then adds feedforward and compensation outside the rate loop. The motor driver limits the combined torque request.
 
 After each feedback refresh, Gimbal publishes the yaw and pitch motor angles relative to their zero points (see Topic in section 4).
 
@@ -26,13 +34,15 @@ The pitch mechanical limit is given by `pit_max_angle` and `pit_min_angle`, the 
 
 上电首次就绪前，云台保持放松，缺少 IMU 数据不会锁存超时。若已经选择控制模式，首次收到新鲜、有效的角速度和欧拉角后，控制器以实测姿态初始化目标。等待时切回放松或遥控失联会取消使能请求。
 
-可在调试器中查看 `feedback_guard_.imu_state_` 和 `feedback_guard_.fault_`。首次等待为 `WAITING`，数据有效为 `READY`，就绪后数据超时或无效为 `UNAVAILABLE`。运行中任一 IMU 数据超过 50 ms 未更新会锁存 `IMU_TIMEOUT`。数据恢复不会解除故障，需先进入 `SET_MODE_RELAX` 再重新选择控制模式。
+调试时，`feedback_guard_.imu_started_` 表示是否已经收到过一组新鲜、有效的角速度和欧拉角，`feedback_guard_.fault_` 记录锁存的故障。首次就绪后，闭环控制期间任一路 IMU 数据超过 50 ms 未更新会锁存 `IMU_TIMEOUT`。数据恢复后，需先进入 `SET_MODE_RELAX` 再重新选择控制模式。
 
 At startup the motors remain relaxed until both IMU inputs are fresh and finite.
 An early control request starts from the measured attitude when feedback is ready.
 Relaxing the gimbal or losing the remote cancels the request. Once ready, a gyro or
 Euler timeout over 50 ms during control latches a fault. Return to `SET_MODE_RELAX`
 before re-enabling control, even if the IMU is already reporting again.
+In the debugger, `feedback_guard_.imu_started_` shows whether the controller has ever
+received a fresh, valid pair of IMU inputs. Inspect `feedback_guard_.fault_` for the latched fault.
 
 `GetEvent()` 返回的 `LibXR::Event` 注册了全局枚举 `GimbalEvent` 的四个值：`SET_MODE_RELAX`、`SET_MODE_COMMON`、`SET_MODE_AUTOPATROL`、`SET_MODE_LOW_SENSITIVITY`。激活对应的事件 ID 即切换模式，通常由 `EventBinder` 把遥控器事件绑定到这些 ID。CMD 的 `CMD_EVENT_START_CTRL` 与 `CMD_EVENT_LOST_CTRL` 都切换到 `SET_MODE_RELAX`。
 
@@ -41,7 +51,7 @@ before re-enabling control, even if the IMU is already reporting again.
 
 目标由 CMD 的控制模式决定：
 
-- 操作员控制（`CMD_OP_CTRL`）：`gimbal_cmd` 的 yaw / pit 作为角速度输入，积分为目标角，最大 4π rad/s；`SET_MODE_LOW_SENSITIVITY` 下乘以 0.1。
+- 操作员控制（`CMD_OP_CTRL`）：`gimbal_cmd` 的 yaw / pit 作为角速度输入，积分为目标角，yaw 最大 5 rad/s，pitch 最大 4π rad/s；`SET_MODE_LOW_SENSITIVITY` 下乘以 0.1。
 - 自动控制且 `cmd.GetAIGimbalStatus()` 为真：直接使用 `gimbal_cmd` 的目标角及其一阶、二阶导数，导数作为前馈。
 - 自动控制且 `cmd.GetAIGimbalStatus()` 为假：`SET_MODE_AUTOPATROL` 下 yaw 目标以 1 rad/s 匀速增加，pitch 目标按 `patrol_range` 与 `patrol_omega` 周期性摆动；其他模式按摇杆输入积分，yaw 方向取反。
 
@@ -52,11 +62,17 @@ before re-enabling control, even if the IMU is already reporting again.
 
 The target depends on the CMD control mode:
 
-- Operator control (`CMD_OP_CTRL`): the yaw / pit of `gimbal_cmd` are angular-velocity inputs integrated into the target angles, at most 4π rad/s; multiplied by 0.1 in `SET_MODE_LOW_SENSITIVITY`.
+- Operator control (`CMD_OP_CTRL`): the yaw / pit of `gimbal_cmd` are angular-velocity inputs integrated into the target angles, up to 5 rad/s for yaw and 4π rad/s for pitch; multiplied by 0.1 in `SET_MODE_LOW_SENSITIVITY`.
 - Automatic control with `cmd.GetAIGimbalStatus()` true: the target angles of `gimbal_cmd` are used directly, together with their first and second derivatives as feedforward.
 - Automatic control with `cmd.GetAIGimbalStatus()` false: in `SET_MODE_AUTOPATROL` the yaw target increases at a constant 1 rad/s and the pitch target oscillates periodically according to `patrol_range` and `patrol_omega`; in the other modes the stick input is integrated, with the yaw direction inverted.
 
 ## 3. 构造接口 / Constructor
+
+本模块仅使用串级 PID。迁移旧配置时，删除 `param.mbc`。需要模型控制的实例请改用 `xiaoshuaijie/AutoGimbal`，并按其构造接口调整参数。原有板载辨识、遥测和在线调参接口已移除。
+
+This module uses cascaded PID only. Remove `param.mbc` from existing configurations.
+For model-based control, migrate the instance to `xiaoshuaijie/AutoGimbal` and follow its
+constructor signature. The on-board identification, telemetry and live tuning APIs have been removed.
 
 ```cpp
 Gimbal(CMD& cmd,

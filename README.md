@@ -219,26 +219,26 @@ modules:
           gimbal_cmd_topic_name: "gimbal_cmd"
 ```
 
-`cmd` 取自 `QDU-Robomaster/CMD` 实例，`motor_pit` 与 `motor_yaw` 取自实现 `Motor` 接口的电机实例（该配置中分别为 `FHU-RoboMaster/RMMotor` 与 `QDU-Robomaster/DMMotor` 实例），它们须在本实例之前列出。`referee` 填 `nullptr`，或填 `QDU-Robomaster/Referee` 实例；指针依赖写成 `'&id'`。
+`cmd` 取自 `FHU-RoboMaster/CMD` 实例，`motor_pit` 与 `motor_yaw` 取自实现 `Motor` 接口的电机实例（该配置中分别为 `FHU-RoboMaster/RMMotor` 与 `FHU-RoboMaster/VanguardDMMotor` 实例），它们须在本实例之前列出。`referee` 填 `nullptr`，或填 `FHU-RoboMaster/Referee` 实例；指针依赖写成 `'&id'`。
 
-`cmd` is taken from a `QDU-Robomaster/CMD` instance, and `motor_pit` and `motor_yaw` from motor instances implementing the `Motor` interface (a `FHU-RoboMaster/RMMotor` and a `QDU-Robomaster/DMMotor` instance in that configuration); they are listed before this instance. `referee` is `nullptr` or a `QDU-Robomaster/Referee` instance; pointer dependencies are written as `'&id'`.
+`cmd` is taken from a `FHU-RoboMaster/CMD` instance, and `motor_pit` and `motor_yaw` from motor instances implementing the `Motor` interface (a `FHU-RoboMaster/RMMotor` and a `FHU-RoboMaster/VanguardDMMotor` instance in that configuration); they are listed before this instance. `referee` is `nullptr` or a `FHU-RoboMaster/Referee` instance; pointer dependencies are written as `'&id'`.
 
 ## 6. 依赖与硬件 / Dependencies and Hardware
 
 依赖：
 
-- `QDU-Robomaster/CMD`：云台命令、控制模式与 CMD 事件。
+- `FHU-RoboMaster/CMD`：云台命令、控制模式与 CMD 事件。
 - `FHU-RoboMaster/Motor`：pitch 与 yaw 电机的接口。
-- `QDU-Robomaster/Referee`：`referee` 参数的类型。
+- `FHU-RoboMaster/Referee`：`referee` 参数的类型。
 - LibXR。
 
 硬件：pitch 与 yaw 两个实现 `Motor` 接口的电机，以及发布欧拉角和角速度 Topic 的云台 IMU 与姿态解算。
 
 Dependencies:
 
-- `QDU-Robomaster/CMD`: gimbal command, control mode and CMD events.
+- `FHU-RoboMaster/CMD`: gimbal command, control mode and CMD events.
 - `FHU-RoboMaster/Motor`: interface of the pitch and yaw motors.
-- `QDU-Robomaster/Referee`: type of the `referee` parameter.
+- `FHU-RoboMaster/Referee`: type of the `referee` parameter.
 - LibXR.
 
 Hardware: pitch and yaw motors implementing the `Motor` interface, and a gimbal IMU with attitude estimation that publishes the Euler angle and angular velocity Topics.

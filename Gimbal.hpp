@@ -4,11 +4,11 @@
 /* === MODULE MANIFEST V2 ===
 module_description: 云台控制模块：pitch / yaw 两轴的角度环与角速度环闭环控制 / Gimbal control Module with cascaded angle and angular-velocity loops on the pitch and yaw axes
 depends:
-- id: QDU-Robomaster/CMD
+- id: FHU-RoboMaster/CMD
   ref: same-or-dev
 - id: FHU-RoboMaster/Motor
   ref: same-or-dev
-- id: QDU-Robomaster/Referee
+- id: FHU-RoboMaster/Referee
   ref: same-or-dev
 === END MANIFEST === */
 // clang-format on
